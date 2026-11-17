@@ -4,8 +4,8 @@
 // no instruction, so the v2 VM still typed the value as int32/any and lowered the
 // arithmetic or comparison around it as integer math: `w *= Float:f()` gave 0.0,
 // `w += Float:f()` gave garbage and `w > Float:f()` compared bit patterns. The
-// compiler now emits bitcast.f32 / bitcast.i32 for these retags, and also for an
-// untagged `any` operand that the operator treats as float (`w *= GetArrayCell()`).
+// compiler now emits bitcast.f32 / bitcast.i32 for these retags. (An untagged `any`
+// operand in float arithmetic is rejected with error 461; see fail-any-float-binary.)
 
 enum Tag { Tag_Zero };
 
@@ -45,22 +45,6 @@ public void main() {
 
     // constants
     printfloat(view_as<float>(0x3F800000) * 2.0);
-
-    // untagged any as a float operand
-    w = 1.5; w *= AnyOne();                 printfloat(w);
-    w = 1.5; w += AnyOne();                 printfloat(w);
-    w = 1.5; w = w - AnyOne();              printfloat(w);
-    printnum(2.0 > AnyOne());
-    printnum(0.5 < AnyOne() <= 2.0);
-    printnum(1.0 < AnyOne() < 2.0);
-    any anys[2];
-    anys[1] = 1.5;
-    w = 2.0; w *= anys[1];                  printfloat(w);
-
-    // any on the left of a float compound assignment
-    any a = 1.5;
-    a *= 2.0;                               printfloat(a);
-    a -= 0.5;                               printfloat(a);
 
     // lvalue retags
     cells[1] = view_as<int>(2.0);

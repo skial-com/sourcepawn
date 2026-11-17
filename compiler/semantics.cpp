@@ -384,10 +384,10 @@ bool Semantics::CheckEnumStructVarDecl(VarDeclBase* decl) {
         return true;
 
     // Handle array literal initializer — validate against enum struct fields.
-    if (init->as<ArrayExpr>()) {
+    if (auto array = init->as<ArrayExpr>()) {
         AutoErrorPos aep(init->pos());
         ir::Value* node =
-           ValidateEnumStructInitializer(decl->type()->asEnumStruct(), init, nullptr);
+            ValidateEnumStructInitializer(decl->type()->asEnumStruct(), array, nullptr);
         if (!node)
             return false;
         decl->set_sema_init_rhs(node);
@@ -419,15 +419,48 @@ bool Semantics::CheckEnumStructVarDecl(VarDeclBase* decl) {
     return true;
 }
 
-ir::Value* Semantics::ValidateEnumStructInitializer(EnumStructDecl* es, Expr* init,
-                                                    Type* expr_type)
-{
-    auto array = init->as<ArrayExpr>();
-    if (!array) {
-        report(init->pos(), 47);
+// Checks a single initializer entry against |field| of an enum struct.
+ir::Value* Semantics::CheckEnumStructField(LayoutFieldDecl* field, Expr* expr) {
+    const auto& type = field->type_info();
+    if (type.type->isArray()) {
+        ir::Value* elem = nullptr;
+        if (!CheckArrayInitialization(this, type, expr, &elem) || !elem)
+            return nullptr;
+        return elem;
+    }
+
+    if (auto es = type.type->asEnumStruct()) {
+        if (auto array = expr->as<ArrayExpr>())
+            return ValidateEnumStructInitializer(es, array, type.type);
+    }
+
+    AutoErrorPos pos(expr->pos());
+
+    ir::Value* expr_ir = CheckExpr(expr);
+    if (!expr_ir)
+        return nullptr;
+
+    QualType v = expr_ir->qual_type();
+    if (!expr_ir->is(IrKind::Constant)) {
+        report(8);
         return nullptr;
     }
 
+    ConversionKind ck = FindConversion(*v, type.type, CvtContext::Assignment);
+    if (!HasImplicitConversion(ck)) {
+        ReportConversionDiagnostic(expr->pos(), type.type, *v);
+        return nullptr;
+    }
+    if (IsNopConversion(ck))
+        return expr_ir;
+    ir::Value* converted = BuildConversion(expr_ir, ck, type.type);
+    assert(converted);
+    return converted;
+}
+
+ir::Value* Semantics::ValidateEnumStructInitializer(EnumStructDecl* es, ArrayExpr* array,
+                                                    Type* expr_type)
+{
     const auto& field_list = es->fields();
     auto field_iter = field_list.begin();
 
@@ -442,38 +475,8 @@ ir::Value* Semantics::ValidateEnumStructInitializer(EnumStructDecl* es, Expr* in
         auto field = *field_iter;
         field_iter++;
 
-        const auto& type = field->type_info();
-        if (type.type->isArray()) {
-            ir::Value* elem = nullptr;
-            if (!CheckArrayInitialization(this, type, expr, &elem) || !elem)
-                continue;
+        if (ir::Value* elem = CheckEnumStructField(field, expr))
             elements.emplace_back(elem);
-        } else {
-            AutoErrorPos pos(expr->pos());
-
-            ir::Value* expr_ir = CheckExpr(expr);
-            if (!expr_ir)
-                continue;
-
-            QualType v = expr_ir->qual_type();
-            if (!expr_ir->is(IrKind::Constant)) {
-                report(8);
-                continue;
-            }
-
-            ConversionKind ck = FindConversion(*v, type.type, CvtContext::Assignment);
-            if (!HasImplicitConversion(ck)) {
-                ReportConversionDiagnostic(expr->pos(), type.type, *v);
-                continue;
-            }
-            if (!IsNopConversion(ck)) {
-                ir::Value* converted = BuildConversion(expr_ir, ck, type.type);
-                assert(converted);
-                elements.emplace_back(converted);
-            } else {
-                elements.emplace_back(expr_ir);
-            }
-        }
     }
 
     if (array->ellipses()) {
@@ -1024,13 +1027,21 @@ ir::Value* Semantics::CheckBinaryExprImpl(BinaryExprState& state) {
             return nullptr;
         }
 
+        if ((left_type->isAny() && !op->left.type->coercesToInt()) ||
+            (right_type->isAny() && !op->right.type->coercesToInt()))
+        {
+            report(state.expr, 461) << get_token_string(token) << left_type << right_type;
+            return nullptr;
+        }
+
         if (op->left.ck == ConversionKind::TagMismatch)
             report(state.left, 213) << op->left.type << left_type;
         if (op->right.ck == ConversionKind::TagMismatch)
             report(state.right, 213) << op->right.type << right_type;
 
-        state.right = BuildConversion(state.right, op->right);
-        if (!IsAssignOp(token))
+        if (!op->right.IsNop())
+            state.right = BuildConversion(state.right, op->right);
+        if (!op->left.IsNop() && !IsAssignOp(token))
             state.left = BuildConversion(state.left, op->left);
 
         if (IsCompare(token))
@@ -1581,10 +1592,28 @@ ir::Value* Semantics::CheckCastExpr(CastExpr* expr, QualType target) {
     return new ir::Cast(expr, operand, cast_type);
 }
 
-// This is a hack. Most code is not prepared to handle iMETHODMAP in type
-// checks, so for now, we forbid it by default. Since the '.' operator *is*
-// prepared for this, we have a special analysis option to allow returning
-// types as values.
+static ir::Value* FunctionAsValue(Expr* expr, FunctionDecl* fun) {
+    auto canonical = fun->canonical();
+    if (canonical->is_native()) {
+        report(expr, 76);
+        return nullptr;
+    }
+    if (canonical->return_array() || canonical->return_type()->isArray()) {
+        report(expr, 182);
+        return nullptr;
+    }
+    if (!canonical->impl()) {
+        report(expr, 4) << canonical->name();
+        return nullptr;
+    }
+
+    // Mark as being indirectly invoked. Direct invocations go
+    // through BindCallTarget.
+    canonical->set_is_callback();
+    markusage(canonical, uREAD);
+    return new ir::FunctionRef(expr, canonical);
+}
+
 ir::Value* Semantics::CheckSymbolExpr(SymbolExpr* expr, bool allow_types) {
     AutoErrorPos aep(expr->pos());
 
@@ -1606,27 +1635,8 @@ ir::Value* Semantics::CheckSymbolExpr(SymbolExpr* expr, bool allow_types) {
             return new ir::Constant(expr, const_val);
         }
         case StmtKind::FunctionDecl:
-        case StmtKind::MemberFunctionDecl: {
-            auto fun = decl->as<FunctionDecl>()->canonical();
-            if (fun->is_native()) {
-                report(expr, 76);
-                return nullptr;
-            }
-            if (fun->return_array() || fun->return_type()->isArray()) {
-                report(expr, 182);
-                return nullptr;
-            }
-            if (!fun->impl()) {
-                report(expr, 4) << fun->name();
-                return nullptr;
-            }
-
-            // Mark as being indirectly invoked. Direct invocations go
-            // through BindCallTarget.
-            fun->set_is_callback();
-            markusage(fun, uREAD);
-            return new ir::FunctionRef(expr, fun);
-        }
+        case StmtKind::MemberFunctionDecl:
+            return FunctionAsValue(expr, decl->as<FunctionDecl>());
         case StmtKind::ClassDecl:
         case StmtKind::EnumStructDecl:
         case StmtKind::MethodmapDecl:
@@ -1870,6 +1880,13 @@ ir::Value* Semantics::CheckFieldAccessExpr(FieldAccessExpr* expr, bool from_call
         }
 
         auto member = layout->FindMember(expr->name());
+        if (auto prop = member ? member->as<PropertyDecl>() : nullptr) {
+            if (!prop->is_static()) {
+                report(expr, 176) << prop->name() << typename_decl->name();
+                return nullptr;
+            }
+            return new ir::Accessor(expr, token, nullptr, prop);
+        }
         if (!member || !member->as<MemberFunctionDecl>()) {
             report(expr, 444) << typename_decl->name() << expr->name();
             return nullptr;
@@ -1879,10 +1896,8 @@ ir::Value* Semantics::CheckFieldAccessExpr(FieldAccessExpr* expr, bool from_call
             report(expr, 176) << method->decl_name() << typename_decl->name();
             return nullptr;
         }
-        if (!from_call) {
-            report(expr, 76);
-            return nullptr;
-        }
+        if (!from_call)
+            return FunctionAsValue(expr, method);
         markusage(method, uREAD);
         return new ir::MethodRef(expr, token, base, method);
     }
@@ -1918,6 +1933,10 @@ ir::Value* Semantics::CheckFieldAccessExpr(FieldAccessExpr* expr, bool from_call
     }
 
     if (auto prop = member->as<PropertyDecl>()) {
+        if (prop->is_static()) {
+            report(expr, 492) << prop->name() << map->name() << prop->name();
+            return nullptr;
+        }
         // This is the only scenario in which we need to compute a load of the
         // base address. Otherwise, we're only accessing the type.
         if (auto lval = base->as<ir::Lvalue>())
@@ -2087,7 +2106,8 @@ ir::Value* Semantics::CheckEnumStructFieldAccessExpr(FieldAccessExpr* expr, ir::
     auto field = field_decl->as<LayoutFieldDecl>();
     assert(field);
 
-    return new ir::FieldRef(expr, expr->token(), base, field);
+    QualType result_type(*field->type(), base->qual_type().is_const());
+    return new ir::FieldRef(expr, expr->token(), base, field, result_type);
 }
 
 ir::Value* Semantics::CheckClassFieldAccessExpr(FieldAccessExpr* expr, ir::Value* base,
@@ -2103,6 +2123,10 @@ ir::Value* Semantics::CheckClassFieldAccessExpr(FieldAccessExpr* expr, ir::Value
         return nullptr;
 
     if (auto prop = member->as<PropertyDecl>()) {
+        if (prop->is_static()) {
+            report(expr, 492) << prop->name() << decl->name() << prop->name();
+            return nullptr;
+        }
         if (auto lval = base->as<ir::Lvalue>())
             base = new ir::Rvalue(lval);
         return new ir::Accessor(expr, expr->token(), base, prop);
@@ -2121,7 +2145,7 @@ ir::Value* Semantics::CheckClassFieldAccessExpr(FieldAccessExpr* expr, ir::Value
     auto field = member->as<LayoutFieldDecl>();
     assert(field);
 
-    return new ir::FieldRef(expr, expr->token(), base, field);
+    return new ir::FieldRef(expr, expr->token(), base, field, field->type());
 }
 
 ir::Value* Semantics::CheckStaticFieldAccessExpr(FieldAccessExpr* expr, ir::Value* base) {
@@ -2136,6 +2160,16 @@ ir::Value* Semantics::CheckStaticFieldAccessExpr(FieldAccessExpr* expr, ir::Valu
     Type* type = *base_type;
     Decl* field = FindEnumStructField(type, expr->name());
     if (!field) {
+        // Static methods are accessed with "."; give a better diagnostic than
+        // pretending they don't exist (issue #1119). Note this also covers
+        // calls, since "::" never reaches the method call path.
+        auto layout = base->to<ir::Typename>()->decl()->as<LayoutDecl>();
+        if (auto member = layout ? layout->FindMember(expr->name()) : nullptr) {
+            if (auto fun = member->as<MemberFunctionDecl>(); fun && fun->is_static()) {
+                report(expr, 177) << fun->decl_name() << layout->name() << fun->decl_name();
+                return nullptr;
+            }
+        }
         report(expr, 105) << type << expr->name();
         return nullptr;
     }
@@ -2273,7 +2307,11 @@ ir::Value* Semantics::CheckCallExpr(CallExpr* call) {
 
         markusage(fun, uREAD);
 
-        if (fun->deprecate())
+        // We only fire deprecated warnings for functions that are not
+        // themselves deprecated. Otherwise, migration of dependent
+        // functions becomes very annoying.
+        FunctionDecl* caller = sc_->func();
+        if (fun->deprecate() && !(caller && caller->deprecate()))
             report(call, 234) << fun->name() << fun->deprecate();
     } else if (target) {
         call->set_callee(target->type()->to<FunctionType>());
@@ -2491,9 +2529,7 @@ ir::Value* Semantics::ProcessArgument(CallExpr* call, FunctionType* ft, QualType
         arg = new ir::Rvalue(arg->to<ir::Lvalue>());
     }
 
-#ifndef NDEBUG
     bool handling_this = call->implicit_this() && (pos == 0);
-#endif
 
     QualType arg_type = arg->qual_type();
     bool lvalue = arg->lvalue();
@@ -2537,10 +2573,11 @@ ir::Value* Semantics::ProcessArgument(CallExpr* call, FunctionType* ft, QualType
     } else if (formal->isReference()) {
         assert(!handling_this);
 
-        if (!lvalue ||
-            (arg->is(IrKind::Index) &&
-             (arg_type->maybe_lit_size().value_or(4) != 4)))
-        {
+        if (!lvalue) {
+            report(arg, 22); // must be lvalue (non-constant)
+            return nullptr;
+        }
+        if (arg->is(IrKind::Index) && (arg_type->maybe_lit_size().value_or(4) != 4)) {
             report(arg, 35) << visual_pos; // argument type mismatch
             return nullptr;
         }
@@ -2581,6 +2618,17 @@ ir::Value* Semantics::ProcessArgument(CallExpr* call, FunctionType* ft, QualType
         if (lvalue) {
             arg = new ir::Rvalue(arg->to<ir::Lvalue>());
             arg_type = arg->qual_type();
+        }
+
+        // Enum structs are passed by reference, so const must be respected
+        // here just like it is for arrays (bug 758). We make an exception
+        // for |this|: enum struct methods always receive a mutable |this|
+        // as there is no way to declare a const method.
+        if (!handling_this && formal->isEnumStruct() && arg_type.is_const() &&
+            !formal.is_const())
+        {
+            report(arg, 35) << visual_pos; // argument type mismatch
+            return nullptr;
         }
 
         if (arg_type->isInt() && formal->isInt64()) {
@@ -2757,7 +2805,7 @@ bool Semantics::TestSymbol(Decl* sym, bool testconst) {
         // for the function and check now.
         if (canonical->body()) {
             CheckFunctionReturnUsage(canonical);
-            if (canonical->scope() && !canonical->is_callback())
+            if (canonical->scope() && canonical->is_live() && !canonical->is_callback())
                 TestSymbols(canonical->scope(), true);
         }
     } else if (auto var = sym->as<VarDeclBase>()) {
@@ -3411,11 +3459,12 @@ ir::Value* Semantics::CheckFunctionExpr(FunctionExpr* expr) {
 
 bool Semantics::CheckPragmaUnusedStmt(PragmaUnusedStmt* stmt) {
     for (const auto& decl : stmt->symbols()) {
-        decl->set_is_read();
-
-        if (decl->as<VarDecl>()) {
-            decl->set_is_written();
-            break;
+        if (auto var = decl->as<VarDeclBase>()) {
+            var->set_is_read();
+            if (var->as<VarDecl>())
+                var->set_is_written();
+        } else if (auto fun = decl->as<FunctionDecl>()) {
+            fun->canonical()->set_maybe_used();
         }
     }
     return true;
@@ -3690,16 +3739,6 @@ ir::Value* Semantics::BuildConversion(ir::Value* from, ConversionKind ck, Type* 
         }
         case ConversionKind::CoerceNull:
             return CoerceNull(from, to);
-        case ConversionKind::Trivial:
-        case ConversionKind::TagMismatch:
-            if (to->isFloat() && !from->type()->isFloat()) {
-                if (auto lval = from->as<ir::Lvalue>())
-                    from = new ir::Rvalue(lval);
-                if (auto* c = from->as<ir::Constant>())
-                    return new ir::Constant(from->pn(), ConstVal(to, c->get_cell()));
-                return new ir::Cast(from->pn(), from, to);
-            }
-            return from;
         default:
             return from;
     }
