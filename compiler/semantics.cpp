@@ -28,11 +28,9 @@ namespace cc {
 static bool AreSliceElementsCompatible(Type* t1, Type* t2) {
     if (t1 == t2)
         return true;
-    auto size1 = t1->maybe_lit_size();
-    auto size2 = t2->maybe_lit_size();
-    if (size1 && size2)
-        return *size1 == *size2;
-    return false;
+    int s1 = t1->podLoadSize();
+    int s2 = t2->podLoadSize();
+    return s1 == s2 && (s1 == 1 || s1 == 4);
 }
 
 // Don't allow implicit slices for the new int8 and int16 types. We allow
@@ -1421,7 +1419,7 @@ static inline bool IsValidIntWidthChange(Type* from, Type* to) {
 static inline bool CastNeedsRvalue(ir::Value* inner, Type* to_type) {
     if (inner->is(IrKind::Accessor))
         return true;
-    auto type = inner->type();
+    auto type = inner->type()->normalize();
     if (type->isWideInt() || to_type->isWideInt())
         return true;
     if (type->isChar())
@@ -1451,7 +1449,8 @@ ir::Value* Semantics::CheckCastExpr(CastExpr* expr, QualType target) {
             return nullptr;
     }
 
-    QualType out_type = inner_ir->qual_type();
+    QualType src = inner_ir->qual_type();
+    QualType out_type(src->normalize(), src.is_const());
     ir::Value* operand = inner_ir;
 
     std::optional<ConstVal> const_result;
@@ -1511,13 +1510,6 @@ ir::Value* Semantics::CheckCastExpr(CastExpr* expr, QualType target) {
     } else if (to_type->isEnumStruct() || from_type->isEnumStruct()) {
         report(expr, 95) << to_type;
     }
-    if (from_type->isReference() && !to_type->isReference()) {
-        if (to_type->isEnumStruct()) {
-            report(expr, 136);
-            return nullptr;
-        }
-        to_type = types_->defineReference(to_type);
-    }
 
     ArrayType* to_array_type = nullptr;
     if (actual_array)
@@ -1539,11 +1531,6 @@ ir::Value* Semantics::CheckCastExpr(CastExpr* expr, QualType target) {
             return nullptr;
         }
     }
-    if (actual_array && from_type->isInt64()) {
-        report(expr, 460) << actual_array << to_array_type;
-        return nullptr;
-    }
-
     if (actual_array)
         to_type = to_array_type;
 
@@ -1592,12 +1579,40 @@ ir::Value* Semantics::CheckCastExpr(CastExpr* expr, QualType target) {
     return new ir::Cast(expr, operand, cast_type);
 }
 
+// Ensures the function is bound, and returns whether it has a signature.
+bool Semantics::BindFunctionOnDemand(FunctionDecl* fun) {
+    if (fun->signature())
+        return true;
+
+    // It's possible to use global functions in weird contexts before they've
+    // been evaluated yet, for example:
+    //
+    //     int f() { new x[h()]; }
+    //     int h() { return 5; }
+    //
+    // So, we allow recursively binding into global functions.
+    if (fun->is_bound() || fun->kind() != StmtKind::FunctionDecl)
+        return false;
+
+    SemaContext sc(this);
+    ke::SaveRestore<SemaContext*> push_sc(sc_, &sc);
+    fun->Bind(sc);
+    return !!fun->signature();
+}
+
 static ir::Value* FunctionAsValue(Expr* expr, FunctionDecl* fun) {
     auto canonical = fun->canonical();
     if (canonical->is_native()) {
         report(expr, 76);
         return nullptr;
     }
+
+    // We can see a null signature if a function name was used as part of a
+    // type in the function's own signature, eg: f(a[f]) {}
+    //
+    // Since this is cyclic we can't resolve it.
+    if (!canonical->signature())
+        return nullptr;
     if (canonical->return_array() || canonical->return_type()->isArray()) {
         report(expr, 182);
         return nullptr;
@@ -1627,6 +1642,22 @@ ir::Value* Semantics::CheckSymbolExpr(SymbolExpr* expr, bool allow_types) {
     switch (decl->kind()) {
         case StmtKind::VarDecl:
         case StmtKind::ArgDecl:
+            if (!decl->as<VarDeclBase>()->type_info().type) {
+                // We can get here if we haven't processed a "let" declaration
+                // yet:
+                //
+                //   f() { x = 0; }
+                //   let x = 0;
+                //
+                // We can also get here if we're evaluating an expression in
+                // the bind phase, and semantic analysis hasn't had a chance
+                // to infer the type of 'x' yet:
+                //
+                //   let x = 5;
+                //   int a[x];
+                report(expr, 493) << decl->name();
+                return nullptr;
+            }
             return new ir::Variable(expr, decl->as<VarDeclBase>());
         case StmtKind::ConstDecl:
         case StmtKind::EnumFieldDecl: {
@@ -1635,8 +1666,12 @@ ir::Value* Semantics::CheckSymbolExpr(SymbolExpr* expr, bool allow_types) {
             return new ir::Constant(expr, const_val);
         }
         case StmtKind::FunctionDecl:
-        case StmtKind::MemberFunctionDecl:
-            return FunctionAsValue(expr, decl->as<FunctionDecl>());
+        case StmtKind::MemberFunctionDecl: {
+            auto fun = decl->as<FunctionDecl>();
+            if (!BindFunctionOnDemand(fun))
+                return nullptr;
+            return FunctionAsValue(expr, fun);
+        }
         case StmtKind::ClassDecl:
         case StmtKind::EnumStructDecl:
         case StmtKind::MethodmapDecl:
@@ -2298,6 +2333,11 @@ ir::Value* Semantics::CheckCallExpr(CallExpr* call) {
         assert(fun->canonical() == fun);
         call->set_callee(fun);
 
+        // If we are running during the name binding pass, we might not have
+        // a function signature yet. If so, bind it now.
+        if (!BindFunctionOnDemand(fun))
+            return nullptr;
+
         if (fun->return_type()->isArray() || fun->return_type()->isEnumStruct()) {
             if (fun->is_analyzing() || !CheckFunctionDecl(fun)) {
                 report(call, 411);
@@ -2646,8 +2686,14 @@ ir::Value* Semantics::ProcessArgument(CallExpr* call, FunctionType* ft, QualType
             ReportInvalidNativeArgument(arg, *arg_type);
     }
 
-    if (formal)
+    if (formal) {
         arg = CoerceNull(arg, *formal);
+    } else if (arg_type->isNull()) {
+        // Encode nulls in legacy variadic arguments to a 0, to avoid RTTI
+        // weirdness (the null would get stashed in a local to pass as byref,
+        // and the local would get type TopObject which is otherwise unused.
+        arg = new ir::Constant(arg->pn(), ConstVal(types_->type_int(), 0));
+    }
     return arg;
 }
 
@@ -3327,6 +3373,11 @@ bool Semantics::CheckFunctionDeclImpl(FunctionDecl* info) {
         auto rt = info->return_type();
         if ((rt->isArray() || rt->isEnumStruct()) && !CheckNativeCompoundReturn(info))
             return false;
+
+        if (rt->isHeapItem() || !rt->isAllowedInNativeCall()) {
+            ReportInvalidNativeArgument(info, rt);
+            return false;
+        }
 
         for (const auto& arg : info->args()) {
             if (arg->type() && !arg->type()->isAllowedInNativeCall())

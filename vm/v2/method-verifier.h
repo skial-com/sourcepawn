@@ -72,7 +72,7 @@ class MethodVerifier final
     }
     const TypeDesc* verifyGlobalIndex(uint16_t index);
     bool verifyJumpOffset(cell_t offset);
-    bool verifyParamCount(cell_t nparams);
+    bool verifyParamCount(uint32_t nparams);
     bool verifyDimensionCount(cell_t ndims);
     bool verifyCallArguments(const smx_rtti_method* method, const TypeDesc* sig,
                              uint32_t arg_count);
@@ -113,7 +113,7 @@ class MethodVerifier final
     };
 
     bool handleJoins();
-    bool mergeTracker(Block* block, VerifyData* other);
+    const TypeDesc* ComputeJoinType(const TypeDesc* t1, const TypeDesc* t2);
     bool verifyJoin(VerifyData* first, VerifyData* other);
     bool verifyJoins(Block* block);
     bool pushStack(const TypeDesc* type);
@@ -123,6 +123,7 @@ class MethodVerifier final
     bool checkCell(const TypeDesc* td);
     bool popIntOrFloat();
     bool checkIntOrFloat(const TypeDesc* td);
+    bool checkInt(const TypeDesc* td);
     bool popInt32();
     bool popStack(uint32_t num_operands);
     bool pushHeap(uint32_t num_cells);

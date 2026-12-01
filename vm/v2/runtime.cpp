@@ -944,8 +944,6 @@ const TypeDesc* Runtime::LoadType(FastRtti& parser) {
             return GetPrimitiveType(TypeKind::Int32);
         }
         default:
-            assert(false);
-
             ReportError("Invalid type data byte: %x", b);
             return nullptr;
     }
@@ -966,15 +964,28 @@ const TypeDesc* Runtime::LoadArgType(FastRtti& parser) {
         }
     }
 
-    if (b == cb::kByRef)
+    bool byref = (b == cb::kByRef);
+    if (byref)
         parser.NextByte();
 
     const TypeDesc* td = LoadType(parser);
     if (!td)
         return nullptr;
 
-    if (b == cb::kByRef)
+    if (byref) {
+        if (td->IsCompositeValue() || td->IsReference()) {
+            ReportErrorNumber(SP_ERROR_RTTI);
+            return nullptr;
+        }
         return GetReferenceType(td);
+    }
+
+    // These MUST be byref since for ABI reasons there must be a 1:1
+    // relationship between argument count and cell_t count.
+    if (td->IsInt64() || td->IsFloat64() || td->IsIntPtr()) {
+        ReportErrorNumber(SP_ERROR_RTTI);
+        return nullptr;
+    }
     return td;
 }
 
@@ -1027,9 +1038,23 @@ const TypeDesc* Runtime::LoadClosureType(uint32_t method_index) {
     return env_->types()->GetClosure(signature, upvar_types);
 }
 
+static bool IsAllowedInNativeCall(const TypeDesc* td) {
+    while (td->IsArrayish())
+        td = td->array_elt();
+    if (td->IsHeapItem())
+        return false;
+    if (td->IsReference() && td->ref_type()->IsHeapItem())
+        return false;
+    return true;
+}
+
 const TypeDesc* Runtime::LoadFunctionSignature(FastRtti& parser, bool is_native) {
     uint32_t expected_argc;
     if (!parser.ReadFunctionSignatureArgCount(&expected_argc)) {
+        ReportError("invalid function signature");
+        return nullptr;
+    }
+    if (expected_argc > SP_MAX_CALL_ARGUMENTS) {
         ReportError("invalid function signature");
         return nullptr;
     }
@@ -1054,6 +1079,21 @@ const TypeDesc* Runtime::LoadFunctionSignature(FastRtti& parser, bool is_native)
         return_type = LoadType(parser);
         if (!return_type)
             return nullptr;
+
+        // Anything wider than a cell should have been returned through an
+        // outparam.
+        if (return_type->IsCompositeValue() || return_type->IsReference() ||
+            return_type->IsInt64() || return_type->IsFloat64() || return_type->IsIntPtr())
+        {
+            ReportErrorNumber(SP_ERROR_RTTI);
+            return nullptr;
+        }
+
+        // Not supported until natives have RTTI.
+        if (is_native && return_type->IsHeapItem()) {
+            ReportErrorNumber(SP_ERROR_RTTI);
+            return nullptr;
+        }
     } else {
         parser.NextByte();
         return_type = GetPrimitiveType(TypeKind::Void);
@@ -1064,6 +1104,10 @@ const TypeDesc* Runtime::LoadFunctionSignature(FastRtti& parser, bool is_native)
         const TypeDesc* arg = LoadArgType(parser);
         if (!arg)
             return nullptr;
+        if (is_native && !IsAllowedInNativeCall(arg)) {
+            ReportErrorNumber(SP_ERROR_RTTI);
+            return nullptr;
+        }
         args.push_back(arg);
     }
 
@@ -1255,7 +1299,7 @@ void* Runtime::GetArrayElem(SpArray* array, uint32_t index) {
     return data + (index * elt_size);
 }
 
-Handle<SpArray> Runtime::NewSlice(SpArray* array, uint32_t index) {
+Handle<SpSlice> Runtime::NewSlice(SpArray* array, uint32_t index) {
     assert(!array->td->array_elt()->IsArrayish());
     if (index >= array->length) {
         ReportOutOfBoundsError(index, array->length);
@@ -1266,35 +1310,42 @@ Handle<SpArray> Runtime::NewSlice(SpArray* array, uint32_t index) {
     if (td->kind() != TypeKind::ArraySlice)
         td = GetSliceType(td->array_elt());
 
-    auto slice = heap_.New<SpArray>(td);
+    auto slice = heap_.New<SpSlice>(td);
     if (!slice)
         return nullptr;
     slice->length = array->length - index;
     slice->data = heap_.ToLocalAddr(GetArrayElem(array, index));
+
+    // The slice's data points into |array|'s payload, so the slice must
+    // keep the base alive for as long as it is referenced.
+    array->AddRef();
+    slice->owner = heap_.ToLocalAddr(array);
     return slice;
 }
 
-Handle<SpArray> Runtime::NewSliceEs(uint32_t data, uint32_t size) {
+Handle<SpSlice> Runtime::NewSliceEs(uint32_t data, uint32_t size) {
     auto td = GetSliceType(GetPrimitiveType(TypeKind::Any));
-    auto slice = heap_.New<SpArray>(td);
+    auto slice = heap_.New<SpSlice>(td);
     if (!slice)
         return nullptr;
 
     slice->length = size;
     slice->data = data;
+    slice->owner = 0;
     return slice;
 }
 
-Handle<SpArray> Runtime::NewFlatSlice(cell_t local_addr, const TypeDesc* td, uint32_t index) {
+Handle<SpSlice> Runtime::NewFlatSlice(cell_t local_addr, const TypeDesc* td, uint32_t index) {
     assert(td->IsFlatArray());
     assert(index <= td->array_size());
 
     const TypeDesc* slice_td = GetSliceType(td->array_elt());
-    Handle<SpArray> slice = heap_.New<SpArray>(slice_td);
+    Handle<SpSlice> slice = heap_.New<SpSlice>(slice_td);
     if (!slice)
         return nullptr;
     slice->length = td->array_size() - index;
     slice->data = local_addr + index * td->array_elt()->element_size();
+    slice->owner = 0;
     return slice;
 }
 
@@ -1352,6 +1403,54 @@ bool Runtime::CopyArrayOfObjects(cell_t src_addr, cell_t dest_addr) {
         if (new_item)
             new_item->AddRef();
     }
+    return true;
+}
+
+// A fixed array (eg T[][X]) can be passed to an argument of type T[][].
+// This helper verifies that a store to T[i] will not violate the type
+// of the actual array object (eg that the inner dimension is a fixed
+// array of length X).
+bool Runtime::CheckArrayElemStore(const TypeDesc* expected_elt, const HeapItem* new_item) {
+    if (new_item && new_item->td->kind() == TypeKind::ArraySlice) {
+        ReportErrorNumber(SP_ERROR_SLICE_ESCAPE);
+        return false;
+    }
+    if (new_item) {
+        if (new_item->td != expected_elt) {
+            ReportErrorNumber(SP_ERROR_PARAM);
+            return false;
+        }
+    } else {
+        // FixedArray slots must never hold a null row.
+        if (expected_elt->kind() == TypeKind::FixedArray) {
+            ReportErrorNumber(SP_ERROR_NULL_DEREF);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Runtime::StoreArrayElem(cell_t base_addr, cell_t index, cell_t val_addr) {
+    auto array = heap_.ToPhysAddr<SpArray*>(base_addr);
+    if (!array) {
+        ReportErrorNumber(SP_ERROR_NULL_DEREF);
+        return false;
+    }
+    if (index >= array->length) {
+        ReportOutOfBoundsError(index, array->length);
+        return false;
+    }
+
+    auto new_item = heap_.ToPhysAddr<HeapItem*>(val_addr);
+    if (!CheckArrayElemStore(array->td->array_elt(), new_item))
+        return false;
+
+    cell_t* ptr = reinterpret_cast<cell_t*>(GetArrayElem(array, index));
+    if (new_item)
+        new_item->AddRef();
+    if (auto old_item = heap_.ToPhysAddr<HeapItem*>(*ptr))
+        old_item->Release();
+    *ptr = val_addr;
     return true;
 }
 

@@ -141,9 +141,10 @@ ConversionKind FindArrayConversion(ArrayType* from, ArrayType* to, CvtContext wh
         return ConversionKind::Illegal;
 
     // Hacky shortcut for single rank arrays, allowing strings to be copied
-    // into char arrays of greater or equal size.
-    if ((IsReturnOrAssign(why) || why == CvtContext::Argument) &&
-        from->isCharArray() && to->isCharArray() && from->size() && from->size() <= to->size())
+    // into char arrays of greater or equal size. We only do this when the
+    // array is implicitly copied.
+    if (IsReturnOrAssign(why) && from->isCharArray() && to->isCharArray() &&
+        from->size() && from->size() <= to->size())
     {
         return ConversionKind::Trivial;
     }
@@ -170,13 +171,13 @@ ConversionKind FindArrayConversion(ArrayType* from, ArrayType* to, CvtContext wh
             return ConversionKind::Illegal;
 
         if (to_iter->inner()->isAny()) {
-            if (from_iter->inner()->maybe_lit_size().value_or(0) != 4)
+            if (from_iter->inner()->podLoadSize() != 4)
                 return ConversionKind::Illegal;
             return ConversionKind::Trivial;
         }
 
         if (from_iter->inner()->isAny()) {
-            if (to_iter->inner()->maybe_lit_size().value_or(0) != 4)
+            if (to_iter->inner()->podLoadSize() != 4)
                 return ConversionKind::Illegal;
             return ConversionKind::Trivial;
         }

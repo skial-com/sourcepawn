@@ -302,6 +302,12 @@ MethodVerifier::verifyOp(OPCODE op) {
                 return pushStack(base);
             }
 
+            // We don't allow computing an address into a non-flat array. This,
+            // when combined with STOR_I_A, could allow bypassing covariant
+            // assignment checks.
+            if (base->array_elt()->IsNonFlatArray())
+                return reportError(SP_ERROR_INSTRUCTION_PARAM);
+
             if (base->array_elt()->IsCompositeValue())
                 return pushStack(base->array_elt());
             return pushStack(rt_->GetReferenceType(base->array_elt()));
@@ -448,7 +454,7 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* td;
             if (!popStack(&td))
                 return false;
-            if (!checkCell(td) && !td->IsInt64() && !td->IsIntPtr())
+            if (!checkInt(td) && !td->IsInt64() && !td->IsIntPtr())
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
             return pushStack(cell_type());
         }
@@ -457,7 +463,7 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* td;
             if (!popStack(&td))
                 return false;
-            if (!checkCell(td) && !td->IsInt64() && !td->IsIntPtr())
+            if (!checkInt(td) && !td->IsInt64() && !td->IsIntPtr())
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
             return pushStack(cell_type());
         }
@@ -538,7 +544,7 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* td;
             if (!popStack(&td))
                 return false;
-            if (!checkCell(td) && !td->IsIntPtr())
+            if (!checkInt(td) && !td->IsInt64() && !td->IsIntPtr())
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
             return pushStack(int64_type());
         }
@@ -547,7 +553,7 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* td;
             if (!popStack(&td))
                 return false;
-            if (!checkCell(td) && !td->IsInt64())
+            if (!checkInt(td) && !td->IsInt64() && !td->IsIntPtr())
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
             return pushStack(intptr_type());
         }
@@ -717,16 +723,26 @@ MethodVerifier::verifyOp(OPCODE op) {
             if (op == OP_CALLN || op == OP_CALLVA)
                 arg_count = (uint8_t)read<uint8_t>();
             else
-                arg_count = (uint8_t)sig->expected_argc();
+                arg_count = sig->expected_argc();
 
             bool is_ctor = (raw_method->flags & kRttiMethod_Ctor) == kRttiMethod_Ctor;
             if (is_ctor != (op == OP_NEWOBJ))
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
 
+            if (is_ctor) {
+                if (raw_method->flags & kRttiMethod_Native)
+                    return reportError(SP_ERROR_INSTRUCTION_PARAM);
+                if (arg_count == 0)
+                    return reportError(SP_ERROR_INSTRUCTION_PARAM);
+            }
+
             // For NEWOBJ the VM supplies |this|, so the operand stack only
             // carries the explicit constructor arguments.
             if (is_ctor)
                 arg_count--;
+
+            if (!verifyParamCount(arg_count))
+                return false;
 
             if (!verifyCallArguments(raw_method, sig, arg_count))
                 return false;
@@ -741,7 +757,19 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* return_td;
             if (is_ctor) {
                 auto classdef = smx_->FindClassdefForMethod(method_index);
-                return_td = rt_->GetClassdefType(classdef);
+                if (!classdef || (classdef->flags & kClassType_Mask) != kClassType_Class)
+                    return reportError(SP_ERROR_INSTRUCTION_PARAM);
+                auto this_td = rt_->GetClassdefType(classdef);
+                if (!this_td)
+                    return false;
+                // newobj constructors return void, and take |this| as an
+                // implicit first argument.
+                if (sig->return_type()->kind() != TypeKind::Void ||
+                    sig->args().empty() || sig->args()[0] != this_td)
+                {
+                    return reportError(SP_ERROR_INSTRUCTION_PARAM);
+                }
+                return_td = this_td;
             } else {
                 return_td = sig->return_type();
             }
@@ -904,7 +932,7 @@ MethodVerifier::verifyOp(OPCODE op) {
                 return false;
             if (td->kind() != TypeKind::Function)
                 return reportError(SP_ERROR_INSTRUCTION_PARAM);
-            if (!popCell())
+            if (!popInt32())
                 return false;
             return pushStack(td);
         }
@@ -929,6 +957,8 @@ MethodVerifier::verifyOp(OPCODE op) {
             const TypeDesc* sig = fn->fn_signature();
 
             uint32_t expected_argc = sig->expected_argc();
+            if (!verifyParamCount(expected_argc))
+                return false;
 
             VerifyData* v = block_->data<VerifyData>();
             if (v->stack.size() < expected_argc)
@@ -1163,52 +1193,50 @@ static inline bool IsPodType(const TypeDesc* type) {
     }
 }
 
+const TypeDesc* MethodVerifier::ComputeJoinType(const TypeDesc* t1, const TypeDesc* t2) {
+    if (t1 == t2)
+        return t1;
+
+    if (t1->kind() == TypeKind::Null || t2->kind() == TypeKind::Null) {
+        const TypeDesc* other_t = (t1->kind() == TypeKind::Null) ? t2 : t1;
+        if (other_t->kind() == TypeKind::Null)
+            return t1;
+        if (other_t->IsHeapItem())
+            return other_t;
+        return nullptr;
+    }
+
+    if (IsPodType(t1) && IsPodType(t2)) {
+        if (t1->slot_size() != sizeof(cell_t) || t2->slot_size() != sizeof(cell_t))
+            return nullptr;
+        return any_type();
+    }
+
+    if (t1->IsCompositeValue() || t2->IsCompositeValue())
+        return nullptr;
+
+    if (t1->IsArrayish() && t2->IsArrayish() && t1->array_elt() == t2->array_elt())
+        return rt_->GetArrayType(t1->array_elt());
+
+    return nullptr;
+}
+
 bool MethodVerifier::verifyJoin(VerifyData* first, VerifyData* other) {
     if (first->stack.size() != other->stack.size()) {
         return reportError(SP_ERROR_INSTRUCTION_PARAM);
     }
 
     for (size_t i = 0; i < first->stack.size(); i++) {
-        const TypeDesc* t1 = first->stack[i];
-        const TypeDesc* t2 = other->stack[i];
-
-        if (t1 == t2)
-            continue;
-
-        if (t1->kind() == TypeKind::Null || t2->kind() == TypeKind::Null) {
-            const TypeDesc* other_t = (t1->kind() == TypeKind::Null) ? t2 : t1;
-            if (other_t->kind() == TypeKind::Null) {
-                // both null — no change
-            } else if (other_t->IsHeapItem()) {
-                first->stack[i] = other_t;
-            } else {
-                return reportError(SP_ERROR_INSTRUCTION_PARAM);
-            }
-        } else if (IsPodType(t1) && IsPodType(t2)) {
-            if (t1->slot_size() != t2->slot_size())
-                return reportError(SP_ERROR_INSTRUCTION_PARAM);
-
-            first->stack[i] = any_type();
-        } else if (t1->IsCompositeValue() || t2->IsCompositeValue()) {
+        const TypeDesc* joined = ComputeJoinType(first->stack[i], other->stack[i]);
+        if (!joined)
             return reportError(SP_ERROR_INSTRUCTION_PARAM);
-        } else if (t1->IsArrayish() && t2->IsArrayish() && t1->array_elt() == t2->array_elt()) {
-            first->stack[i] = rt_->GetArrayType(t1->array_elt());
-        } else {
-            return reportError(SP_ERROR_INSTRUCTION_PARAM);
-        }
+        first->stack[i] = joined;
     }
 
     return true;
 }
 
-bool
-MethodVerifier::mergeTracker(Block* block, VerifyData* other) {
-    VerifyData* join = block->data<VerifyData>();
-    return verifyJoin(join, other);
-}
-
-bool
-MethodVerifier::handleJoins() {
+bool MethodVerifier::handleJoins() {
     if (block_->predecessors().empty())
         return true;
 
@@ -1232,19 +1260,19 @@ MethodVerifier::handleJoins() {
             VerifyData* data = block_->data<VerifyData>();
             *data = *pred_data;
 
-            // Save the entry state.
-            data->entry = std::make_unique<VerifyData>(*pred_data);
-
             found_pred = true;
             continue;
         }
 
-        if (!mergeTracker(block_, pred_data))
+        VerifyData* join = block_->data<VerifyData>();
+        if (!verifyJoin(join, pred_data))
             return false;
     }
 
     if (verify_later)
         verify_joins_.push_back(block_);
+
+    VerifyData* data = block_->data<VerifyData>();
 
     // If the block had no incoming edges other than backedges, then this would
     // be a backedge to the entry block, which we allow in V2 as we don't have
@@ -1253,18 +1281,20 @@ MethodVerifier::handleJoins() {
     if (!found_pred) {
         assert(verify_later);
 
-        VerifyData* data = block_->data<VerifyData>();
         if (!data->entry) {
             assert(block_ == graph_->entry());
             data->entry = std::make_unique<VerifyData>(*data);
         }
         return true;
     }
+
+    // Capture the entry stack after computing joins, since verifyJoint() can
+    // mutate the simulated stack to widen types.
+    data->entry = std::make_unique<VerifyData>(*data);
     return true;
 }
 
-bool
-MethodVerifier::verifyJoins(Block* block) {
+bool MethodVerifier::verifyJoins(Block* block) {
     VerifyData* join_data = block->data<VerifyData>();
     VerifyData* entry = join_data->entry.get();
 
@@ -1272,8 +1302,14 @@ MethodVerifier::verifyJoins(Block* block) {
         Block* other_pred = block->predecessors()[i];
         VerifyData* other_edge = other_pred->data<VerifyData>();
 
-        if (!verifyJoin(entry, other_edge))
-            return false;
+        if (entry->stack.size() != other_edge->stack.size())
+            return reportError(SP_ERROR_INSTRUCTION_PARAM);
+
+        for (size_t j = 0; j < entry->stack.size(); j++) {
+            const TypeDesc* joined = ComputeJoinType(entry->stack[j], other_edge->stack[j]);
+            if (joined != entry->stack[j])
+                return reportError(SP_ERROR_INSTRUCTION_PARAM);
+        }
     }
     return true;
 }
@@ -1322,6 +1358,9 @@ bool MethodVerifier::checkCell(const TypeDesc* td) {
     switch (td->kind()) {
         case TypeKind::Void:
         case TypeKind::Int64:
+        case TypeKind::Float64:
+        case TypeKind::IntPtr:
+        case TypeKind::Reference:
             return false;
         default:
             return true;
@@ -1333,6 +1372,20 @@ bool MethodVerifier::checkIntOrFloat(const TypeDesc* td) {
         case TypeKind::Bool:
         case TypeKind::Int32:
         case TypeKind::Float32:
+        case TypeKind::Char8:
+        case TypeKind::Int8:
+        case TypeKind::Int16:
+        case TypeKind::Any:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool MethodVerifier::checkInt(const TypeDesc* td) {
+    switch (td->kind()) {
+        case TypeKind::Bool:
+        case TypeKind::Int32:
         case TypeKind::Char8:
         case TypeKind::Int8:
         case TypeKind::Int16:
@@ -1443,10 +1496,9 @@ MethodVerifier::verifyDimensionCount(cell_t ndims) {
 }
 
 bool
-MethodVerifier::verifyParamCount(cell_t nparams) {
-    if (nparams < 0 || nparams > SP_MAX_CALL_ARGUMENTS) {
+MethodVerifier::verifyParamCount(uint32_t nparams) {
+    if (nparams > SP_MAX_CALL_ARGUMENTS)
         return reportError(SP_ERROR_INSTRUCTION_PARAM);
-    }
     return true;
 }
 
@@ -1457,6 +1509,8 @@ bool MethodVerifier::verifyCallArguments(const smx_rtti_method* method, const Ty
     uint32_t expected_argc = sig->expected_argc();
     uint32_t first_arg = 0;
     if (is_ctor) {
+        if (expected_argc == 0)
+            return reportError(SP_ERROR_INSTRUCTION_PARAM);
         expected_argc--;
         first_arg = 1;
     }
@@ -1507,49 +1561,24 @@ bool MethodVerifier::verifyLocalSlots() {
     if (!method_)
         return reportError(SP_ERROR_FILE_FORMAT);
 
-    // :TODO: replace with function TypeDesc
-    auto parser = rt_->image()->GetTypeParser(method_->signature);
-    if (!parser.ReadFunctionSignatureArgCount(&arg_count_))
-        return reportError(SP_ERROR_FILE_FORMAT);
+    // Parse the signature through the shared loader used by all OP_CALL*,
+    // OP_CALLI, and cb::kFunctionPtr sites, so argument/return shapes are
+    // validated identically everywhere.
+    const TypeDesc* sig = rt_->LoadMethodSignature(method_index_);
+    if (!sig)
+        return false;
 
-    uint8_t variadic;
-    if (!parser.GetByte(&variadic))
-        return reportError(SP_ERROR_FILE_FORMAT);
-    is_variadic_ = (variadic == cb::kLegacyVariadic);
-    if (is_variadic_)
-        parser.NextByte();
-
-    // Read return type
-    uint8_t type_byte;
-    if (!parser.GetByte(&type_byte))
-        return reportError(SP_ERROR_FILE_FORMAT);
-    if (type_byte == cb::kVoid) {
-        parser.NextByte();
-        return_type_ = rt_->GetPrimitiveType(TypeKind::Void);
-    } else {
-        return_type_ = rt_->LoadType(parser);
-        if (!return_type_)
-            return reportError(SP_ERROR_FILE_FORMAT);
-    }
-
-    uint32_t formal_argc = arg_count_;
-    if (is_variadic_)
-        arg_count_++;
-
+    return_type_ = sig->return_type();
+    is_variadic_ = sig->is_variadic();
+    arg_count_ = static_cast<uint32_t>(sig->args().size());
     arg_types_ = ke::FixedArray<const TypeDesc*>(arg_count_);
-    for (uint32_t i = 0; i < formal_argc; i++) {
-        auto td = rt_->LoadArgType(parser);
-        if (!td)
-            return reportError(SP_ERROR_FILE_FORMAT);
-        arg_types_[i] = td;
-    }
-    if (is_variadic_)
-        arg_types_[formal_argc] = rt_->GetPrimitiveType(TypeKind::LegacyVarArgs);
+    for (uint32_t i = 0; i < arg_count_; i++)
+        arg_types_[i] = sig->args()[i];
 
     if (!method_->locals)
         return true;
 
-    parser = rt_->image()->GetTypeParser(method_->locals);
+    auto parser = rt_->image()->GetTypeParser(method_->locals);
 
     // Check for closure upvar slots before local slots.
     {
@@ -1593,6 +1622,53 @@ bool MethodVerifier::verifyLocalSlots() {
    return true;
 }
 
+static bool IsCell32Pod(const TypeDesc* td) {
+    switch (td->kind()) {
+        case TypeKind::Bool:
+        case TypeKind::Int32:
+        case TypeKind::Float32:
+        case TypeKind::Any:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool IsCompatiblePodArrayElts(const TypeDesc* dest_elt, const TypeDesc* src_elt) {
+    if (dest_elt == src_elt)
+        return true;
+    if (dest_elt->kind() == TypeKind::Any)
+        return IsCell32Pod(src_elt);
+    if (src_elt->kind() == TypeKind::Any)
+        return IsCell32Pod(dest_elt);
+    return false;
+}
+
+static bool ArrayStoreShapesMatch(const TypeDesc* dest, const TypeDesc* src) {
+    for (;;) {
+        const TypeDesc* dest_elt = dest->array_elt();
+        const TypeDesc* src_elt = src->array_elt();
+        if (dest_elt == src_elt)
+            return true;
+        if (!dest_elt->IsArrayish() || !src_elt->IsArrayish()) {
+            if (dest_elt->IsArrayish() != src_elt->IsArrayish())
+                return false;
+            return IsCompatiblePodArrayElts(dest_elt, src_elt);
+        }
+        if (src_elt->kind() != TypeKind::Array && src_elt->kind() != TypeKind::FixedArray)
+            return false;
+        if (dest_elt->kind() == TypeKind::FixedArray) {
+            if (src_elt->kind() != TypeKind::FixedArray ||
+                dest_elt->array_size() != src_elt->array_size())
+            {
+                return false;
+            }
+        }
+        dest = dest_elt;
+        src = src_elt;
+    }
+}
+
 bool MethodVerifier::ValidateStore(const TypeDesc* dest, const TypeDesc* src, StoreContext ctx) {
     if (dest->IsCompositeValue() && ctx == StoreContext::Store)
         return reportError(SP_ERROR_INVALID_INSTRUCTION);
@@ -1617,12 +1693,14 @@ bool MethodVerifier::ValidateStore(const TypeDesc* dest, const TypeDesc* src, St
             } else if (src->kind() != TypeKind::Array && src->kind() != TypeKind::FixedArray) {
                 return reportError(SP_ERROR_INVALID_INSTRUCTION);
             }
-            if (dest->array_elt() != src->array_elt())
-                return ValidateStore(dest->array_elt(), src->array_elt(), ctx);
+            if (!ArrayStoreShapesMatch(dest, src))
+                return reportError(SP_ERROR_INVALID_INSTRUCTION);
             return true;
         }
         case TypeKind::FixedArray: {
-            if (dest != src)
+            if (src->kind() != TypeKind::FixedArray || dest->array_size() != src->array_size())
+                return reportError(SP_ERROR_INVALID_INSTRUCTION);
+            if (!ArrayStoreShapesMatch(dest, src))
                 return reportError(SP_ERROR_INVALID_INSTRUCTION);
             return true;
         }
