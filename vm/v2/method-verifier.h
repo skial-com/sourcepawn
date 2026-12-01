@@ -39,6 +39,7 @@ class MethodVerifier final
     ke::FixedArray<const TypeDesc*>&& arg_types() { return std::move(arg_types_); }
     ke::FixedArray<const TypeDesc*>&& upvar_types() { return std::move(upvar_types_); }
     BitSet&& mutated_args() { return std::move(mutated_args_); }
+    std::vector<uint32_t>&& legacy_elem_pcs() { return std::move(legacy_elem_pcs_); }
 
     const TypeDesc* cell_type() const;
     const TypeDesc* any_type() const;
@@ -77,6 +78,16 @@ class MethodVerifier final
     bool verifyCallArguments(const smx_rtti_method* method, const TypeDesc* sig,
                              uint32_t arg_count);
     bool reportError(int err);
+
+    uint32_t currentPc() const;
+
+    // Fails if a pop reached the index slot of a pending legacy IDXADDR; only
+    // its paired STOR.I.A may consume it (see OP_IDXADDR).
+    bool checkLegacySlots(size_t depth) {
+        if (!legacy_elem_slots_.empty() && legacy_elem_slots_.back() >= depth)
+            return reportError(SP_ERROR_INSTRUCTION_PARAM);
+        return true;
+    }
 
     cell_t readCell() {
         return read<cell_t>();
@@ -164,6 +175,9 @@ class MethodVerifier final
     const uint8_t* prev_cip_;
     const uint8_t* stop_at_;
     ExternalFuncRefCallback collect_func_refs_;
+    std::vector<size_t> legacy_elem_slots_;
+    // Code offsets of legacy IDXADDR/STOR.I.A pairs that lowering rewrites.
+    std::vector<uint32_t> legacy_elem_pcs_;
 };
 
 } // namespace v2

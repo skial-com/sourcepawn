@@ -76,6 +76,8 @@ MethodInfo::InternalValidate() {
     arg_types_ = std::move(verifier.arg_types());
     upvar_types_ = std::move(verifier.upvar_types());
     mutated_args_ = std::move(verifier.mutated_args());
+    legacy_elem_pcs_ = std::move(verifier.legacy_elem_pcs());
+    std::sort(legacy_elem_pcs_.begin(), legacy_elem_pcs_.end());
 }
 
 const TypeDesc* MethodInfo::GetTypeOfLocal(cell_t offset) const {

@@ -6,8 +6,10 @@
 //
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <amtl/am-fixedarray.h>
 #include <amtl/am-refcounting.h>
@@ -69,6 +71,9 @@ class MethodInfo final : public BaseMethodInfo
 
     void SetMutatedArgs(BitSet&& mutated_args) { mutated_args_ = std::move(mutated_args); }
     const BitSet& mutated_args() const { return mutated_args_; }
+    bool IsLegacyElemPc(uint32_t pc) const {
+        return std::binary_search(legacy_elem_pcs_.begin(), legacy_elem_pcs_.end(), pc);
+    }
 
     void setCompiledFunction(CompiledFunction* fun);
     CompiledFunction* jit() const override {
@@ -112,6 +117,7 @@ class MethodInfo final : public BaseMethodInfo
     ke::FixedArray<const TypeDesc*> upvar_types_;
     ke::FixedArray<int32_t> local_offsets_;
     BitSet mutated_args_;
+    std::vector<uint32_t> legacy_elem_pcs_;
     const TypeDesc* signature_;
 };
 

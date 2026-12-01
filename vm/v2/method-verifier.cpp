@@ -100,6 +100,12 @@ MethodVerifier::verify() {
                 return nullptr;
             prev_cip_ = insn_;
         }
+
+        // A legacy IDXADDR must be paired with its STOR.I.A in the same block.
+        if (!legacy_elem_slots_.empty()) {
+            reportError(SP_ERROR_INSTRUCTION_PARAM);
+            return nullptr;
+        }
     }
 
     // Verify loop headers.
@@ -114,6 +120,10 @@ MethodVerifier::verify() {
     }
 
     return graph_;
+}
+
+uint32_t MethodVerifier::currentPc() const {
+    return (uint32_t)(insn_ - rt_->code().bytes);
 }
 
 bool
@@ -231,6 +241,16 @@ MethodVerifier::verifyOp(OPCODE op) {
         case OP_STOR_I_I32:
         case OP_STOR_I_F32:
         case OP_STOR_I_A: {
+            // Legacy array-constructor pattern (see OP_IDXADDR): the stack holds
+            // [base, index, val] instead of [ref, val]. Treat it as STOR_ELEM_A,
+            // which is verified and runtime-checked like new compiler output.
+            if (op == OP_STOR_I_A && !legacy_elem_slots_.empty() && v->stack.size() >= 3 &&
+                legacy_elem_slots_.back() == v->stack.size() - 2)
+            {
+                legacy_elem_slots_.pop_back();
+                legacy_elem_pcs_.push_back(currentPc());
+                return verifyOp(OP_STOR_ELEM_A);
+            }
             const TypeDesc* val;
             if (!popStack(&val))
                 return false;
@@ -305,8 +325,22 @@ MethodVerifier::verifyOp(OPCODE op) {
             // We don't allow computing an address into a non-flat array. This,
             // when combined with STOR_I_A, could allow bypassing covariant
             // assignment checks.
-            if (base->array_elt()->IsNonFlatArray())
-                return reportError(SP_ERROR_INSTRUCTION_PARAM);
+            if (base->array_elt()->IsNonFlatArray()) {
+                // Compilers before 02e6d45bc built multi-dimensional arrays with
+                // DUP, PUSH.C i, IDXADDR, <inner ctor>, STOR.I.A. Accept that as
+                // the current DUP, PUSH.C i, <inner ctor>, STOR.ELEM.A: this
+                // IDXADDR becomes a no-op that leaves [base, index] on the stack,
+                // and the STOR.I.A that consumes exactly that index slot, in the
+                // same block, becomes STOR.ELEM.A. Any other use of the slot is
+                // rejected. The bytecode is untouched; lowering reads the pcs.
+                if (op != OP_IDXADDR)
+                    return reportError(SP_ERROR_INSTRUCTION_PARAM);
+                legacy_elem_pcs_.push_back(currentPc());
+                if (!pushStack(base) || !pushStack(cell_type()))
+                    return false;
+                legacy_elem_slots_.push_back(v->stack.size() - 1);
+                return true;
+            }
 
             if (base->array_elt()->IsCompositeValue())
                 return pushStack(base->array_elt());
@@ -1351,7 +1385,7 @@ MethodVerifier::popStack(const TypeDesc** type) {
     *type = v->stack.back();
     v->stack_bytes -= (*type)->slot_size();
     v->stack.pop_back();
-    return true;
+    return checkLegacySlots(v->stack.size());
 }
 
 bool MethodVerifier::checkCell(const TypeDesc* td) {
@@ -1440,7 +1474,7 @@ MethodVerifier::popStack(uint32_t num_operands) {
         v->stack_bytes -= type->slot_size();
         v->stack.pop_back();
     }
-    return true;
+    return checkLegacySlots(v->stack.size());
 }
 
 const TypeDesc* MethodVerifier::verifyStackOffset(cell_t offset) {

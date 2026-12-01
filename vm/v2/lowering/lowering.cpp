@@ -385,6 +385,13 @@ void MethodLowerer::LowerBlock() {
         mappings_.push_back({(uint32_t)masm_.pc(), high_offset});
 
         OPCODE op = (OPCODE)reader_.read<uint8_t>();
+        if (method_->IsLegacyElemPc(high_offset)) {
+            // Legacy array-constructor pair, see MethodVerifier OP_IDXADDR.
+            if (op == OP_IDXADDR)
+                continue;
+            assert(op == OP_STOR_I_A);
+            op = OP_STOR_ELEM_A;
+        }
         LowerInstruction(op);
     }
 
